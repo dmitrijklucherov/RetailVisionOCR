@@ -17,3 +17,5 @@ psycopg-pool==3.3.3
 # ML / компьютерное зрение
 scikit-learn==1.9.1
 easyocr==1.7.2
+numpy==2.5.3
+Pillow==12.3.0

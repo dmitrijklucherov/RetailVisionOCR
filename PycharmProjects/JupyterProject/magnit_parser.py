@@ -6,6 +6,23 @@ from bs4 import BeautifulSoup
 
 # Ищет подстроку shopCode= или merchantId=, за которой идут цифры (от 5 до 8 знаков)
 SHOP_CODE_PATTERN = re.compile(r'(?:shopCode|merchantId)=(?:%22)?(\d{5,8})(?:%22)?')
+# Артикул Магнита стоит в пути ссылки (/product/1106090196) или в параметрах и JSON (/product/...-название)
+MAGNIT_SKU_PATTERN = re.compile(r'/product/(?:[^/?#\s]*?-)?(\d{6,12})|(?:product_id|productId|skuId)"?\s*[=:]\s*"?(\d{6,12})')
+
+# 0.Функция поиска артикула: сначала в адресе, затем в JSON со страницы
+def extract_sku(url: str, html_text: str) -> Optional[int]:
+    try:
+        for source in (url, html_text):
+            match = MAGNIT_SKU_PATTERN.search(source)
+            if match:
+                valid_groups = [g for g in match.groups() if g]
+                if valid_groups:
+                    return int(valid_groups[0])
+    except ValueError as value_error:
+        logging.error(f"[Ошибка типов Магнит: SKU] Не удалось преобразовать найденный артикул в число: {value_error}")
+    except Exception as unexpected_error:
+        logging.error(f"[Критический сбой Магнит: SKU] Непредвиденная ошибка: {unexpected_error}")
+    return None
 
 
 # 1.Функция поиска цены в HTML
@@ -45,76 +62,76 @@ def extract_price_by_json(html_text: str) -> Optional[float]:
         logging.error(f"[Ошибка типов Магнит: JSON] Некорректный формат цены: {type_error}")
     # 2. Все остальные ошибки
     except Exception as unexpected_error:
-        print(f"[Критический сбой Магнит: JSON] Непредвиденная ошибка: {unexpected_error}")
+        logging.error(f"[Критический сбой Магнит: JSON] Непредвиденная ошибка: {unexpected_error}")
     return None
 
 # 3. Функция сбора данных и предоставления отчета
-async def get_magnit_data(html_content: str) -> Tuple[Optional[float ], str]:
+async def get_magnit_data(html_content: str, url: str) -> Tuple[Optional[float], str, Optional[int]]:
     try:
         soup = BeautifulSoup(html_content, "html.parser")
         # Извлекаем название товара
         title_el = soup.find("h1")
         title = title_el.text.strip() if title_el else "Товар Магнит"
-        print(f"Товар определен: {title}.")
+        logging.info(f"Товар определен: {title}.")
+        sku_id = extract_sku(url, html_content)
         # Собираем данные двумя методами
         html_price_raw = extract_price_by_html(soup)
         json_price = extract_price_by_json(html_content)
-        # Переводим копейуи в рубли
+        # Переводим копейки в рубли
         html_price = (html_price_raw / 100) if html_price_raw is not None else None
-        # Поиск цены: 1.Оба источника. 2.Из HTML. 3.Из JSON скрипта. 4.Ничего не нашли
-        if html_price is not None and json_price is not None:
-            if html_price == json_price:
-                return html_price, title
-            else:
-                return html_price, title
+        # Магнит отдаёт цену с картой, а JSON-блок может быть без копеек, поэтому приоритет у HTML
         if html_price is not None:
-            return html_price, title
+            return html_price, title, sku_id
         if json_price is not None:
-            return json_price, title
-        return None, title
+            return json_price, title, sku_id
+        return None, title, sku_id
     # Проблемы:
     # 1. Неверная структура данных
     except AttributeError as attr_error:
         logging.error(f"[Ошибка структуры Магнит: title] Нарушена логика тегов при сборке: {attr_error}")
-        return None, "Ошибка разбора структуры Магнит"
+        return None, "Ошибка разбора структуры Магнит", None
     # 2. Все остальные ошибки
     except Exception as unexpected_error:
         logging.error(f"[Критический сбой Магнит: title] Непредвиденная ошибка: {unexpected_error}")
-        return None, "Внутренняя ошибка при сборке данных"
+        return None, "Внутренняя ошибка при сборке данных", None
 
 # 4. Локальные настройки браузера только для "Магнит"
-async def process_magnit(page, url: str) -> Tuple[Optional[float], str]:
+async def process_magnit(page, url: str) -> Tuple[Optional[float], str, Optional[int]]:
     try:
         match = SHOP_CODE_PATTERN.search(url)
         if match:
             extracted_shop = match.group(1)
             current_shop_code = f"%22{extracted_shop}%22"
-            print(f"Код магазина: {current_shop_code}")
+            logging.info(f"Код магазина: {current_shop_code}")
         else:
             current_shop_code = "%22570061%22"
-            print("Код не найден")
+            logging.warning("Код магазина в ссылке не найден, берется дефолтный")
         await page.context.add_cookies([{
             "name": "shopCode",
             "value": current_shop_code,
             "domain": "magnit.ru",
             "path": "/"
         }])
-        # Переход на страницу с ожиданием 3 сек
-        response = await page.goto(url, wait_until="networkidle", timeout=30000)
-        # Если нет страницы или код статутса не 200, получаем статус ошибки и возварщаем None
-        # Делаем задержку в 2 сек для уверенной работы скрипта и запускаем парсинг
+        # networkidle на Магните не наступает из-за фоновых запросов, ждем конкретный блок цены
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        # Если нет страницы или код статуса не 200, получаем статус ошибки и возвращаем None
         if not response or response.status != 200:
             status = response.status if response else "Нет ответа"
-            return None, "Неизвестный товар"
-        await asyncio.sleep(2)
+            logging.warning(f"[Магнит] Страница недоступна: {status}")
+            return None, "Неизвестный товар", None
+        try:
+            await page.wait_for_selector("span[data-test-id='v-product-detail-price-current']", timeout=12000)
+        except asyncio.TimeoutError:
+            logging.warning("[Магнит] Блок цены не появился за 12 сек, разбираем что есть")
         html_content = await page.content()
-        return await get_magnit_data(html_content)
+        # Редирект может добавить артикул в адрес, поэтому смотрим итоговый URL
+        return await get_magnit_data(html_content, page.url or url)
     # Проблемы:
     # 1. Сайт не ответил за указанное в коде время
     except asyncio.TimeoutError:
         logging.error(f"[Таймаут Магнит] Сайт не ответил за 30 сек по ссылке: {url}")
-        return None, "превышено время ожидания сайта Магнит"
+        return None, "превышено время ожидания сайта Магнит", None
     # 2. Все остальные ошибки
     except Exception as core_error:
         logging.error(f"[Движок Магнит] Критический сбой сессии: {core_error}")
-        return None, "Внутренняя ошибка подсистемы браузера"
+        return None, "Внутренняя ошибка подсистемы браузера", None

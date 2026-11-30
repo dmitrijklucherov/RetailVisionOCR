@@ -6,6 +6,7 @@ import logging
 
 from typing import Optional, Tuple
 from bs4 import BeautifulSoup
+from paths import BASE_DIR
 
 
 # 1. Функция поиска артикула 3 разными методами: с помощью регулярки, по тегу html, через системные атрибуты.
@@ -124,10 +125,7 @@ def parse_ozon_page_data(html_content: str, url: str) -> Tuple[Optional[float], 
         json_card_price = get_price_from_json(soup)
         html_page_price = get_price_from_html(soup)
         # Проверка поиска в консоли
-        print("---Проверка цен  Озон---")
-        print(f"Название товара: {title}")
-        print(f"Цена с картой JSON: {json_card_price}")
-        print(f"Цена из HTML-страницы: {html_page_price}")
+        logging.debug(f"[Озон] Название: {title} | цена JSON: {json_card_price} | цена HTML: {html_page_price}")
         # Выбираем цену, которая пойдет дальше, с подстраховкой
         # Если не смогли достать из JSON, то берем из HTML
         final_price = json_card_price if json_card_price is not None else html_page_price
@@ -151,7 +149,7 @@ def parse_ozon_page_data(html_content: str, url: str) -> Tuple[Optional[float], 
 async def process_ozon(page, url: str) -> Tuple[Optional[float], str, Optional[int]]:
     # Запускаем Озон с полным набором сессионных кук
     try:
-        cookies_file = "ozon_cookies.json"
+        cookies_file = os.path.join(BASE_DIR, "ozon_cookies.json")
         # Если файл существует то открываем в режиме чтения с указанием кодировки
         if os.path.exists(cookies_file):
             with open(cookies_file, "r", encoding="utf-8") as f:
@@ -160,21 +158,24 @@ async def process_ozon(page, url: str) -> Tuple[Optional[float], str, Optional[i
                 await page.context.add_cookies(ozon_cookies)
         # Если файла нет, то предупреждаем об этом и продолжаем
         else:
-            print(f"Предупреждение! Файл: {cookies_file} не найден!")
+            logging.warning(f"[Озон] Файл кук: {cookies_file} не найден!")
         # Маскируемся под переход из поисковой системы
         await page.set_extra_http_headers({
             "Referer": "https://google.com",
             "Accept-Language": "ru-RU,ru;q=0.9"
         })
-        # Выполняем переход c задержкой 3 сек
-        response = await page.goto(url, wait_until="networkidle", timeout=30000)
-        # Если нет страницы или код статутса не 200, получаем статус ошибки и возварщаем None
-        # Делаем задержку в 2 сек для уверенной работы скрипта и запускаем парсинг
+        # Выполняем переход: networkidle на Озоне не наступает из-за фоновых запросов
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        # Если нет страницы или код статуса не 200, получаем статус ошибки и возвращаем None
         if not response or response.status != 200:
             status = response.status if response else "Нет ответа"
-            print(f"Ошибкка сети Озон: {status}")
+            logging.warning(f"[Озон] Страница недоступна: {status}")
             return None, f"Ошибка доступа: {status}", None
-        await asyncio.sleep(2)
+        try:
+            # Ждем либо карту цены, либо заголовок товара
+            await page.wait_for_selector("div[id*='state-webPrice'], h1", timeout=15000)
+        except asyncio.TimeoutError:
+            logging.warning("[Озон] Страница товара не отрисовалась за 15 сек, разбираем что есть")
         html_content = await page.content()
         # Артикул появляется в адресе только после редиректа с короткой ссылки ozon.ru/t/...
         return parse_ozon_page_data(html_content, page.url or url)

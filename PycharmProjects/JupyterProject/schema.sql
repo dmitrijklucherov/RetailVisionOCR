@@ -24,3 +24,7 @@ CREATE TABLE price_history (
     price        NUMERIC NOT NULL,
     check_date   TIMESTAMP DEFAULT now()
 );
+
+-- Выборка последней цены и аналитики за период идёт по этому индексу
+CREATE INDEX IF NOT EXISTS idx_price_history_product_date
+    ON price_history (product_code, check_date DESC);
