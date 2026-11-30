@@ -130,7 +130,7 @@ def analyze_message(raw_text: str, peer_id: int) -> str:
             return "Произошла ошибка при обработке ссылки"
         # Собираем одиночные значения из модели для записи в БД
         price = filled_url_model.price
-        title = filled_url_model.title if filled_url_model.title is not None else "Товар Ozon"
+        title = filled_url_model.title if filled_url_model.title is not None else "Товар без названия"
         url = filled_url_model.link[0] if filled_url_model.link else ""
         sku_id = filled_url_model.product_id[0] if filled_url_model.product_id else None
         # Если данные существуют, то записываем их в БД
@@ -141,7 +141,6 @@ def analyze_message(raw_text: str, peer_id: int) -> str:
                     url=url,
                     sku_id=sku_id,
                     price=price,
-                    stock_count=99,
                     title=title
                 ),
                     loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector())

@@ -87,6 +87,7 @@ if __name__ == "__main__":
         level=logging.INFO, # Обычные рабочие события бота
         filename="logs/VKbot.log", # Файл, куда сохранять лог
         filemode="a", # Дописывать новое, не стирая старое
+        encoding="utf-8", # Кириллица в логе читается без кракозябр
         format="%(asctime)s - [%(levelname)s] - %(message)s", # Формат даты и сообщения
         datefmt="%Y-%m-%d %H:%M:%S" # Формат времени
     )

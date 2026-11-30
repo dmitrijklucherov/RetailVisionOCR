@@ -1,0 +1,19 @@
+# Ядро бота
+vk_api==11.10.1
+requests==2.34.2
+python-dotenv==1.2.4
+
+# Валидация данных
+pydantic==2.14.0
+
+# Парсинг
+playwright==1.64.1
+beautifulsoup4==4.15.0
+
+# База данных
+psycopg[binary]==3.3.6
+psycopg-pool==3.3.3
+
+# ML / компьютерное зрение
+scikit-learn==1.9.1
+easyocr==1.7.2

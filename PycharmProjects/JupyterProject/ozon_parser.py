@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 
 
 # 1. Функция поиска артикула 3 разными методами: с помощью регулярки, по тегу html, через системные атрибуты.
-SKU_EXTRACTOR = re.compile(r'/product/(?:\S*-)?(/d{7,11})|/context/detail/id/(/d{7,11})|(?:\b|_)(/d{7,11})(?:/b|_)')
+SKU_EXTRACTOR = re.compile(r'/product/(?:\S*-)?(\d{7,11})|/context/detail/id/(\d{7,11})|(?:\b|_)(\d{7,11})(?:\b|_)')
 
 def extract_sku(soup: BeautifulSoup, url: str) -> Optional[int]:
     try:
@@ -176,7 +176,8 @@ async def process_ozon(page, url: str) -> Tuple[Optional[float], str, Optional[i
             return None, f"Ошибка доступа: {status}", None
         await asyncio.sleep(2)
         html_content = await page.content()
-        return parse_ozon_page_data(html_content, url)
+        # Артикул появляется в адресе только после редиректа с короткой ссылки ozon.ru/t/...
+        return parse_ozon_page_data(html_content, page.url or url)
     # Проблемы:
     # 1. Превышение лимита загрузки более 30 сек
     except asyncio.TimeoutError:

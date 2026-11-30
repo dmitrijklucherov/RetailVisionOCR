@@ -44,14 +44,14 @@ async def try_connect(page, url: str) -> Tuple[Optional[float], str, Optional[in
 # 2. Асинхронная функция запуска браузера с помощью cookie из другого файла(пока только магнит)
 async def main(url_suite: str):
     if not url_suite:
-        return None, "Ошибка! Ссылка пуста"
+        return None, "Ошибка! Ссылка пуста", None
     async with async_playwright() as p:
         # Временная папка гостевого профиля
         guest_profile = os.path.join(os.getcwd(), "guest_browse_data")
         # Запуск браузера
         context = await p.chromium.launch_persistent_context(
             user_data_dir=guest_profile,
-            headless=False,
+            headless=HEADLESS_MODE,
             no_viewport=True,
             ignore_default_args=["--enable-automation"],
             args=[
@@ -67,7 +67,6 @@ async def main(url_suite: str):
         page=context.pages[0] if context.pages else await context.new_page()
         # Тестируем вход на сайт
         price, title, sku_id = await try_connect(page, url_suite)
-        await asyncio.sleep(10)
         await context.close()
         return price, title, sku_id
 
