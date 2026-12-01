@@ -1,0 +1,27 @@
+[Unit]
+Description=VK-бот слежения за ценами (longpoll)
+Documentation=file:///opt/vk-price-bot/README
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vkbot
+Group=vkbot
+WorkingDirectory=/opt/vk-price-bot
+EnvironmentFile=/opt/vk-price-bot/.env
+ExecStart=/opt/vk-price-bot/.venv/bin/python vk.py
+# Обрыв longpoll или падение браузера не должны оставлять бота мёртвым
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+# Chromium с OCR живёт в одном процессе с ботом
+MemoryMax=3G
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

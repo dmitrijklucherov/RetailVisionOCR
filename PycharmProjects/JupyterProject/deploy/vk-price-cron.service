@@ -1,0 +1,23 @@
+[Unit]
+Description=VK-бот: один автоматический прогон обновления цен
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vkbot
+Group=vkbot
+WorkingDirectory=/opt/vk-price-bot
+EnvironmentFile=/opt/vk-price-bot/.env
+Environment=CRON_MODE=cycle
+# Схема поднимается сама: новый сервер не требует ручного psql
+ExecStartPre=/opt/vk-price-bot/.venv/bin/python migrate.py
+ExecStart=/opt/vk-price-bot/.venv/bin/python cron_update.py
+# Прогон десятка ссылок с паузами и браузером может идти долго
+TimeoutStartSec=2h
+Nice=10
+MemoryMax=3G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes

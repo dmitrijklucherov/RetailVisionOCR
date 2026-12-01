@@ -1,0 +1,14 @@
+[Unit]
+Description=Запуск прогона цен vk-price-cron по расписанию
+
+[Timer]
+# Частый обход по чуть-чуть: крон смотрит только те товары, у которых наступил срок
+OnBootSec=3min
+OnUnitActiveSec=20min
+RandomizedDelaySec=5min
+AccuracySec=1min
+# Пропущенные за simple downtime прогоны догоняются после старта
+Persistent=true
+
+[Install]
+WantedBy=timers.target

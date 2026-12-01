@@ -1,6 +1,8 @@
 import logging
 import os
 import re
+import threading
+import time
 
 from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional
@@ -12,6 +14,8 @@ from psycopg_pool import PoolTimeout
 from test_connection import run_parser
 from data_base import Database, build_product_code
 from ai_search import AISearch
+from alert_rules import format_value
+from learning import normalize_query
 
 load_dotenv(ENV_FILE)
 
@@ -20,7 +24,14 @@ ai = AISearch()
 
 # Значения по умолчанию, если пользователь не указал глубину или лимит
 DEFAULT_DAYS = 30
-DEFAULT_TOP = 3
+DEFAULT_TOP = 5
+# Цель дешевле этой суммы бессмысленна: почти наверняка это дни или лимит выдачи
+MIN_TARGET_PRICE = 5.0
+# Сколько минут помним, что показали пользователю в поиске, чтобы его подписка
+# закрепила запрос за товаром
+OFFER_TTL_SEC = 900
+# Кому разрешена команда состояния: без этого диагностика утекает всем подписчикам
+ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").replace(",", " ").split() if x.strip().isdigit()]
 
 # 1. Формируем модель данных
 class FilterMessage(BaseModel):
@@ -28,6 +39,8 @@ class FilterMessage(BaseModel):
     link: List[str] = Field(default=[], description="Все найденные ссылки")
     top_limit: Optional[int] = Field(default=None, ge=1, le=5, description="Лимит вывода товаров(от 1 до 5)")
     days_depth: Optional[int] = Field(default=None, ge=6, le=99, description="Глубина истории(от 6 до 99)")
+    target_price: Optional[float] = Field(default=None, description="Целевая цена подписки")
+    clear_target: bool = Field(default=False, description="Пользователь попросил цель снять")
     price: Optional[float] = Field(default=None, description="Актуальная цена")
     title: Optional[str] = Field(default=None, description="Название товара")
     clean_text: str = Field(default="", description="Весь чистый текст")
@@ -44,6 +57,43 @@ class FilterMessage(BaseModel):
 # Регулярные выражения создаются один раз при запуске модуля для ускорения процесса
 URL_PATTERN = re.compile(r'\bhttps?://[^\s,]+')
 NUMBER_PATTERN = re.compile(r'\b\d{1,2}\b')
+# Цель по слову («до 600», «не дороже 90») или по валюте («600 руб», «999₽»)
+TARGET_PATTERN = re.compile(
+    r'(?:\b(?:до|ниже|не дороже|не выше|макс(?:имум)?)\s+(\d[\d ]{0,9}\d|\d)(?![,.\d])'
+    r'|(?<![\d,.])(\d[\d ]{0,9}\d|\d)(?![,.\d])\s*(?:руб|₽))',
+    re.IGNORECASE
+)
+TARGET_CLEAR = re.compile(r'(?:без цели|снять цель|убрать цель|любую цену)', re.IGNORECASE)
+
+# Память последних выдач поиска по пользователю: (нормазапрос, [коды], время)
+_offers: dict = {}
+_offers_lock = threading.Lock()
+
+
+def _remember_offers(peer_id: int, query_norm: str, codes: List[str]) -> None:
+    with _offers_lock:
+        _offers[peer_id] = (query_norm, codes, time.time())
+
+
+def _learn_from_offer(peer_id: int, product_code: str) -> None:
+    # Подписка на товар из недавней выдачи = подтверждение, что искали именно это
+    with _offers_lock:
+        offer = _offers.get(peer_id)
+        if not offer:
+            return
+        query_norm, codes, seen_at = offer
+        if time.time() - seen_at > OFFER_TTL_SEC:
+            del _offers[peer_id]
+            return
+        if product_code not in codes:
+            return
+        del _offers[peer_id]
+    try:
+        db.register_demand(query_norm, product_code)
+        logging.info(f"[Обучение] Запрос «{query_norm}» закреплён за {product_code}")
+    except (PoolTimeout, OperationalError) as db_error:
+        logging.error(f"[Обучение] Спрос не записан: {db_error}")
+
 
 # 2. Функция определения и распределения полученной ссылки
 def filter_url(raw_text: str, current_model: FilterMessage) -> Optional[FilterMessage]:
@@ -67,21 +117,25 @@ def filter_url(raw_text: str, current_model: FilterMessage) -> Optional[FilterMe
     return current_model
 
 # 3. Функция приема спецкоманд
-def filter_command(raw_text: str) -> Optional[str]:
+def filter_command(raw_text: str, peer_id: int) -> Optional[str]:
     try:
         cleaned_text = raw_text.strip()
         raw_commands = os.getenv("SPECIAL_COMMANDS", "")
         special_commands = [cmd.strip() for cmd in raw_commands.split(",") if cmd.strip()]
         # Сгенерированные в список команды перебираем и сравниваем с данными из .env
         for cmd in special_commands:
-            if cleaned_text.startswith(cmd):
-                logging.info(f"Сработал секретный ключ: {cmd}")
-                if cmd == "###": # Потом изменить
-                    logging.warning("Вызван удаленный перезапуск системы")
-                    return "Перезагружаю систему"
-                elif cmd == "@@@":
-                    logging.info("Запрошен список пользователей бота")
-                    return "Список пользователей"
+            if not cleaned_text.startswith(cmd):
+                continue
+            rest = cleaned_text[len(cmd):].strip().lower()
+            logging.info(f"Сработал секретный ключ: {cmd} от {peer_id}")
+            if cmd == "###":
+                # Диагностика бота доступна только владельцу из ADMIN_IDS
+                if peer_id not in ADMIN_IDS:
+                    logging.warning(f"[Команда] Состояние запросил не владелец: {peer_id}")
+                    return "Команда состояния доступна владельцу бота (заполни ADMIN_IDS в .env)"
+                return status_report(rest)
+            if cmd == "@@@":
+                return my_list_report(peer_id)
     # Перехватываем системные ошибки, такие как сбой доступа к окружению
     except OSError as sys_error:
         logging.error(f"Критическая ошибка операционной системы: {sys_error}")
@@ -90,13 +144,84 @@ def filter_command(raw_text: str) -> Optional[str]:
     except (ValueError, KeyError, TypeError) as config_error:
         logging.error(f"Ошибка конфигурации ли типов данных: {config_error}")
         return "Ошибка конфигурации"
+    except (PoolTimeout, OperationalError) as db_error:
+        logging.error(f"[Команда] База недоступна: {db_error}")
+        return "База данных сейчас недоступна"
     return None
 
-# 4. Функция поиска чисел(лимитов и дней) и текста для анализа запроса
+# 4. Отчёт о состоянии автоматики: заменяет доступ к серверу для владельца
+def status_report(scope: str = "") -> str:
+    snap = db.get_health_snapshot()
+    lines = [
+        "Состояние бота",
+        f"Товаров: {snap['products_total']} (в обходе {snap['products_active']}, "
+        f"отложено {snap['products_silent']})",
+        f"Подписок: {snap['subscribers']}, наблюдений цены: {snap['prices']}",
+        f"Писем: отправлено {snap['alerts_sent']}, в очереди {snap['alerts_pending']}, "
+        f"не дошло {snap['alerts_failed']}",
+    ]
+    for runner, ran_at, note in db.get_heartbeats():
+        age_hours = (time.time() - ran_at.timestamp()) / 3600 if ran_at else None
+        human = f"{round(age_hours, 1)} ч назад" if age_hours is not None else "никогда"
+        lines.append(f"{runner}: последний запуск {human}")
+        if note:
+            lines.append(f"   {note}")
+    health = db.marketplace_health()
+    if health:
+        lines.append("Ветки парсера:")
+        for marketplace, data in sorted(health.items()):
+            state = "глушится" if data["fail_streak"] >= 4 else ("хромает" if data["fail_streak"] else "жива")
+            lines.append(f"   {marketplace}: {state}, ошибок подряд {data['fail_streak']}, "
+                         f"средняя проверка {round(data['avg_ms'] / 1000, 1)}с, наблюдений {data['samples']}")
+    if scope == "длинный":
+        rows = db.get_pending_alerts(20)
+        lines.append(f"Очередь писем: {len(rows)}")
+        for _, vk_id, product_code, reason, _, new_price, attempts, *_ in rows:
+            lines.append(f"   {product_code} -> {vk_id} ({reason}, {format_value(new_price)} руб, "
+                         f"попытка {attempts})")
+    return "\n".join(lines)
+
+# 5. Список того, за чем следит конкретный пользователь
+def my_list_report(peer_id: int) -> str:
+    rows = db.get_user_products(peer_id)
+    if not rows:
+        return "Пока за товарами не следишь. Пришли ссылку — начну."
+    lines = [f"Следишь за {len(rows)} шт.:"]
+    for index, row in enumerate(rows, start=1):
+        product_code, title, url, target, last_price, checked_at, fails, active = row
+        mark = "·" if active else "⏸"
+        current = f"{format_value(last_price)} руб" if last_price else "цена не известна"
+        goal = f", цель {format_value(target)} руб" if target else ""
+        when = f"смотрел {checked_at:%d.%m %H:%M}" if checked_at else "ещё не смотрел"
+        lines.append(f"{index}) {mark} {title} — {current}{goal}, {when}\n    {url}")
+    lines.append("Скажи «до N руб» вместе со ссылкой — напишу именно при этой цене.")
+    return "\n".join(lines)
+
+# 6. Функция поиска чисел(лимитов и дней) и текста для анализа запроса
 def parse_text_and_numbers(raw_text: str, current_model: FilterMessage) -> FilterMessage:
     try:
         # Ссылки вырезаем, иначе цифры из адресов товара собьют лимиты и глубину
         text_without_urls = URL_PATTERN.sub(' ', raw_text)
+        current_model.target_price = None
+        current_model.clear_target = False
+
+        if TARGET_CLEAR.search(text_without_urls):
+            # «без цели» означает снять ограничение, а не поставить нулевую цель
+            text_without_urls = TARGET_CLEAR.sub(' ', text_without_urls)
+            current_model.clear_target = True
+        else:
+            # Цель вырезаем из текста до сбора чисел: «до 60» это цена, а не 60 дней.
+            # Берём первое правдоподобное: «до 3 л 500 руб» — цель 500, а не три литра
+            for match in TARGET_PATTERN.finditer(text_without_urls):
+                digits = re.sub(r'\D', '', match.group(1) or match.group(2) or '')
+                value = float(digits) if digits else None
+                if value is None or value < MIN_TARGET_PRICE:
+                    continue
+                current_model.target_price = value
+                text_without_urls = (text_without_urls[:match.start()] + ' ' +
+                                     text_without_urls[match.end():])
+                break
+
         # Собираем все числа из текста
         numbers = {int(num) for num in NUMBER_PATTERN.findall(text_without_urls)}
 
@@ -118,14 +243,11 @@ def parse_text_and_numbers(raw_text: str, current_model: FilterMessage) -> Filte
         current_model.clean_text = raw_text.strip()
     return current_model
 
-# 5. Функция human-читаемой цены
+# 7. Функция human-читаемой цены
 def format_price(value: float) -> str:
-    rounded = round(float(value), 2)
-    if rounded == int(rounded):
-        return str(int(rounded))
-    return f"{rounded:.2f}".rstrip('0').rstrip(',')
+    return format_value(value)
 
-# 6. Функция сборки ответа по истории цен: (наблюдений, мин, макс, первая, последняя)
+# 8. Функция сборки ответа по истории цен: (наблюдений, мин, макс, первая, последняя)
 def format_price_report(title: str, url: str, stats: Optional[tuple], days_depth: int) -> str:
     if not stats:
         return f"Товар: {title}\nСсылка сохранена, но истории цен пока нет.\n{url}"
@@ -146,21 +268,28 @@ def format_price_report(title: str, url: str, stats: Optional[tuple], days_depth
     lines.append(url)
     return "\n".join(lines)
 
-# 7. Функция записи товара и сборки ответа по истории цен
-def save_and_report(peer_id: int, url: str, sku_id: int, price: float, title: str, days_depth: int) -> str:
+# 9. Функция записи товара и сборки ответа по истории цен
+def save_and_report(peer_id: int, url: str, sku_id: int, price: float, title: str,
+                    days_depth: int, target_price: Optional[float] = None,
+                    clear_target: bool = False) -> str:
     try:
         db_history = db.insert_and_retail_data(
             vk_id=peer_id,
             url=url,
             sku_id=sku_id,
             price=price,
-            title=title
+            title=title,
+            target_price=target_price
         )
         if not db_history:
             return "Ошибка: База данных отклонила запись"
         product_code = build_product_code(url, sku_id)
-        stats = db.get_price_analytics(product_code, days_depth)
-        return format_price_report(title, url, stats, days_depth)
+        _learn_from_offer(peer_id, product_code)
+        if clear_target:
+            # Обычная ссылка цель не трогает, а явная просьба её снимает
+            db.set_target_price(peer_id, product_code, None)
+        report = format_price_report(title, url, db.get_price_analytics(product_code, days_depth), days_depth)
+        return report + "\n\n" + _alert_promise(price, None if clear_target else target_price, clear_target)
     # Проблемы:
     # 1. Сервер перегружен
     except PoolTimeout as pool_error:
@@ -175,7 +304,19 @@ def save_and_report(peer_id: int, url: str, sku_id: int, price: float, title: st
         logging.error(f"[БД SQL Ошибка] Нарушение типов или ключей при записи: {sql_error}")
         return f"Товар: {title} получен, но произошла внутренняя ошибка"
 
-# 8. Функция восстановления ссылки по снятому с картинки артикулу
+# 10. Что именно пообещать пользователю: цель уже достигнута или ещё нет
+def _alert_promise(price: Optional[float], target_price: Optional[float],
+                   clear_target: bool = False) -> str:
+    if clear_target:
+        return "Цель снял. Напишу при заметном снижении цены или на её историческом дне."
+    if target_price and price is not None and float(price) <= float(target_price):
+        return (f"Цель {format_value(target_price)} руб уже достигнута — цена и так ниже. "
+                "Напишу при следующем снижении.")
+    if target_price:
+        return f"Напишу, когда цена опустится до {format_value(target_price)} руб."
+    return "Напишу, когда цена заметно упадёт или встанет на свою историческую низкую."
+
+# 11. Функция восстановления ссылки по снятому с картинки артикулу
 def url_from_screenshot(sku_id: int, raw_text: str) -> Optional[str]:
     lowered = raw_text.lower()
     if "ozon" in lowered:
@@ -184,7 +325,7 @@ def url_from_screenshot(sku_id: int, raw_text: str) -> Optional[str]:
         return f"https://magnit.ru/product/{sku_id}"
     return None
 
-# 9. Функция обработки снимка с ценой: артикул и цену читает OCR
+# 12. Функция обработки снимка с ценой: артикул и цену читает OCR
 def analyze_photo(image_path: str, peer_id: int) -> str:
     # Импорт внутри функции: easyocr тянет за собой torch на несколько секунд, крону он не нужен
     from vision_core import recognize_price_tags
@@ -201,17 +342,21 @@ def analyze_photo(image_path: str, peer_id: int) -> str:
     title = data.get("title") or f"Товар {sku_id}"
     return save_and_report(peer_id, url, sku_id, float(price), title, DEFAULT_DAYS)
 
-# 10. Функция нечеткого поиска товаров по названию через ИИ
-def search_products(query: str, top_limit: int, days_depth: int) -> str:
+# 13. Функция нечеткого поиска товаров по названию через ИИ
+def search_products(query: str, top_limit: int, days_depth: int, peer_id: Optional[int] = None) -> str:
     try:
         all_products = db.get_all_products_for_ai()
+        query_norm = normalize_query(query)
+        demand = db.get_demand_weights(query_norm)
     except (PoolTimeout, OperationalError) as db_error:
         logging.error(f"[БД] ИИ-поиск не получил список товаров: {db_error}")
         return "База данных временно недоступна, повторите запрос позже"
-    matches = ai.find_best_matches(query, all_products, limit=top_limit)
+    matches = ai.find_best_matches(query, all_products, limit=top_limit, demand=demand)
     if not matches:
         return (f"По запросу «{query}» ничего не найдено в твоей базе.\n"
                 f"Пришли ссылку на товар, и я начну следить за его ценой.")
+    if peer_id is not None:
+        _remember_offers(peer_id, query_norm, [str(m[0]) for m in matches])
     blocks = []
     for product_code, sku_id, title, url in matches:
         stats = db.get_price_analytics(product_code, days_depth)
@@ -222,10 +367,10 @@ def search_products(query: str, top_limit: int, days_depth: int) -> str:
     header = f"Нашёл {len(matches)} шт. по запросу «{query}» (период {days_depth} дн.):"
     return header + "\n\n" + "\n\n".join(blocks)
 
-# 8. Функция распределения принимаемых данных
+# 14. Функция распределения принимаемых данных
 def analyze_message(raw_text: str, peer_id: int) -> str:
     # 1. Проверка на спецкоманды (выполняется сразу, без модели)
-    command_reply = filter_command(raw_text)
+    command_reply = filter_command(raw_text, peer_id)
     if command_reply:
         return command_reply
 
@@ -251,7 +396,16 @@ def analyze_message(raw_text: str, peer_id: int) -> str:
 
         # Если данные существуют, то записываем их в БД
         if price is not None and sku_id is not None:
-            return save_and_report(peer_id, url, sku_id, price, title, days_depth)
+            return save_and_report(peer_id, url, sku_id, price, title, days_depth,
+                                   filled_url_model.target_price, filled_url_model.clear_target)
+        if filled_url_model.clear_target and sku_id is not None:
+            if db.set_target_price(peer_id, build_product_code(url, sku_id), None):
+                return f"Цель для «{title}» снят. Напишу при заметном снижении цены."
+        if filled_url_model.target_price and sku_id is not None:
+            # Цену взять не удалось, но цель пользователь назвал — подписываемся на неё
+            if db.set_target_price(peer_id, build_product_code(url, sku_id), filled_url_model.target_price):
+                return (f"Цель {format_value(filled_url_model.target_price)} руб запомнил для «{title}». "
+                        "Цену сейчас взять не удалось, напишу, когда увижу её при обходе.")
         return (f"Товар: {title} найден"
                 f"{', цена: ' + format_price(price) + ' руб.' if price is not None else ', но цена не найдена'}.\n"
                 f"Артикул определить не удалось, поэтому подписка не оформлена.")
@@ -261,4 +415,4 @@ def analyze_message(raw_text: str, peer_id: int) -> str:
         return "Запрос пуст. Пожалуйста, напишите название товара."
 
     # 4. Нечеткий поиск по названиям товаров из базы
-    return search_products(model_data.clean_text, top_limit, days_depth)
+    return search_products(model_data.clean_text, top_limit, days_depth, peer_id)

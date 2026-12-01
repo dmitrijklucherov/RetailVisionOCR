@@ -1,0 +1,4 @@
+# Установочные файлы читаются bash и systemd: перевод строки должен быть только LF
+*.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf

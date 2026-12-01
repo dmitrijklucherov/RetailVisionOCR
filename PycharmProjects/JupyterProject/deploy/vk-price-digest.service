@@ -1,0 +1,20 @@
+[Unit]
+Description=VK-бот: утренняя сводка владельцу
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vkbot
+Group=vkbot
+WorkingDirectory=/opt/vk-price-bot
+EnvironmentFile=/opt/vk-price-bot/.env
+Environment=CRON_MODE=digest
+ExecStart=/opt/vk-price-bot/.venv/bin/python cron_update.py
+TimeoutStartSec=10min
+Nice=10
+MemoryMax=1G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes

@@ -10,3 +10,5 @@ guest_browse_data/
 logs/
 IDEA
 ozon_cookies.json
+# Дампы базы содержат подписки и цены реальных пользователей
+backups/

@@ -1,0 +1,10 @@
+[Unit]
+Description=Ежедневная сводка состояния бота
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

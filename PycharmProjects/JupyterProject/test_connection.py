@@ -125,6 +125,17 @@ def run_parser(url: str, timeout: int = 180) -> Tuple[Optional[float], str, Opti
     future = asyncio.run_coroutine_threadsafe(_parse(url), _get_loop())
     return future.result(timeout)
 
+# 4. Перезапуск браузера из синхронного кода: без этого вторая попытка крона
+#    упала бы на уже мёртвом контексте
+def reset_browser(timeout: int = 20) -> None:
+    if _loop is None or (_context is None and _playwright is None):
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_drop_context(), _get_loop()).result(timeout)
+    except Exception as reset_error:
+        logging.error(f"[Браузер] Перезапуск не состоялся: {reset_error}")
+
+
 # При остановке процесса закрываем Chromium, иначе он остается висеть сиротой
 def _shutdown() -> None:
     if _loop is None or _context is None:
