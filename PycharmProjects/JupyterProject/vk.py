@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from vk_api import vk_api
 from vk_api.bot_longpoll import VkBotEventType, VkBotLongPoll
 from vk_api.exceptions import ApiError
+from vk_api.keyboard import VkKeyboard
 
 from paths import ENV_FILE, LOG_DIR, DATA_DIR
 from filter_message import analyze_message, analyze_photo
@@ -21,12 +22,52 @@ GROUP_ID = os.getenv("GROUP_ID")
 # Пока один запрос парсится, остальные пользователи не должны ждать в очереди
 executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="vk-handler")
 
+# Меню приложения: надписи кнопок — те же слова, что обрабатывает filter_message,
+# поэтому нажатие и набранное вручную идут одной дорогой
+MENU_LINES = (("Каталог", "Подборки"), ("Мои подписки", "Помощь"))
+_menu_cache = {}
+
+
+def menu_keyboard():
+    # Собираем один раз и помним и неудачу: клавиатура от сообщения не зависит
+    if "value" in _menu_cache:
+        return _menu_cache["value"]
+    built = None
+    try:
+        keyboard = VkKeyboard(one_time=False, inline=False)
+        for line_index, line in enumerate(MENU_LINES):
+            if line_index:
+                keyboard.add_line()
+            for label in line:
+                keyboard.add_button(label, color="secondary")
+        built = keyboard.get_keyboard()
+    except Exception as build_error:
+        # Отказ собрать меню не имеет права ронять ответ: кнопки — украшение
+        logging.error(f"[VK] Меню не собрано: {build_error}")
+    _menu_cache["value"] = built
+    return built
+
+
 # Отправка ответа с точечной обработкой отказов со стороны VK
 def send_reply(vk, peer_id: int, text: str) -> None:
+    payload = {"peer_id": peer_id, "message": text, "random_id": int(time.time() * 1000) % 100000}
+    keyboard = menu_keyboard()
+    if keyboard:
+        payload["keyboard"] = keyboard
     try:
-        vk.messages.send(peer_id=peer_id, message=text, random_id=int(time.time() * 1000) % 100000)
+        vk.messages.send(**payload)
     except ApiError as vk_error:
         error_code = vk_error.error.get('error_code')
+        # 121 — VK не принял формат клавиатуры. Отвечаем без неё, а не молчим
+        if error_code == 121 and "keyboard" in payload:
+            logging.warning(f"[VK] Клавиатура отклонена, отвечаем без неё: {vk_error.error.get('error_msg')}")
+            payload.pop("keyboard")
+            try:
+                vk.messages.send(**payload)
+                return
+            except ApiError as retry_error:
+                error_code = retry_error.error.get('error_code')
+                vk_error = retry_error
         logging.error(f"Ошибка VK API! Код:{error_code} для {peer_id}: {vk_error.error.get('error_msg')}")
         if error_code == 901:
             logging.warning(f"Пользователь {peer_id} заблокировал сообщения от сообщества")

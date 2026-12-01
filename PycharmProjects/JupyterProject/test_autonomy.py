@@ -1,5 +1,6 @@
-# Интеграционная проверка автоматики: очередь уведомлений, автономный прогон крона
-# и пользовательский слой (цель по цене, команды ### и @@@, обучение спросу).
+# Интеграционная проверка автоматики: очередь уведомлений, автономный прогон крона,
+# пользовательский слой (цель по цене, команды ### и @@@, обучение спросу)
+# и витрина (категории, подборки, команды приложения).
 # Нужна отдельная база vkbot_test, рабочие данные не трогаются:
 #   createdb -U postgres vkbot_test
 #   python test_autonomy.py
@@ -37,6 +38,9 @@ db = Database()
 TABLES = ("alert_queue", "query_alias", "price_history", "user_subscriptions",
           "products", "parser_stats", "bot_heartbeat")
 ok = fail = 0
+# Крон подменяет time.sleep на пустышку: для истории цен нужны настоящие паузы,
+# иначе снимки попадают в один момент now() и порядок первой/последней цены не определён
+real_sleep = time.sleep
 
 
 def check(name, cond, extra=""):
@@ -315,6 +319,135 @@ def phase_user():
     check("пустой список объяснён", "не следишь" in fm.filter_command("@@@", user_b))
 
 
+# ---------------------------------------------------------------------------
+def phase_catalog():
+    print("=== Фаза 4. Витрина: категории, подборки, команды приложения ===")
+    user_a, user_b = 2001, 2002
+    # Пока база пустая, витрина обязана объяснять, а не показывать пустой список
+    check("пустой каталог объяснён", "Каталог пуст" in fm.analyze_message("Каталог", user_a))
+    check("пустая подборка объяснена", "пока пуста" in fm.analyze_message("подборка упало", user_a))
+
+    # Названия настоящие: по ним и проверяем, что классификатор раскладывает товар сам
+    seed = [
+        (user_a, "https://ozon.ru/product/5/", 5, "Ножницы по металлу", [1200, 1150, 820, 1172], 900.0),
+        (user_a, "https://magnit.ru/product/6", 6, "Манка Шебекинская из твердой пшеницы 500г",
+         [99.99, 89.99, 89.99], None),
+        (user_b, "https://ozon.ru/product/7/", 7, "Топор кованый Тундра 70 см", [2290, 1793, 1900], None),
+        (user_b, "https://magnit.ru/product/8", 8, "Йогурт классический 300г", [79.99, 65.0], None),
+        (user_a, "https://ozon.ru/product/9/", 9, "Авоська на колёсах, 40 л", [500, 480], None),
+        (user_a, "https://ozon.ru/product/10/", 10, "Соль морская пищевая 1кг", [120, 99], None),
+    ]
+    codes = {}
+    for vk_id, url, sku, title, prices, target in seed:
+        db.insert_and_retail_data(vk_id, url, sku, prices[0], title, target_price=target)
+        code = f"{'O' if 'ozon' in url else 'M'}_{sku}"
+        codes[sku] = code
+        for price in prices[1:]:
+            db.record_price(code, float(price))
+            real_sleep(0.02)
+
+    check("до крана категорий нет", db.category_coverage()[1] == 0, str(db.category_coverage()))
+    placed = cron.backfill_categories()
+    # «Авоська» намеренно нераспознаваемая: покрытие не обязано быть стопроцентным
+    check("кран проставил категории", placed == 5, f"проставлено {placed}")
+    check("повтор ничего не перезаписывает", cron.backfill_categories() == 0)
+    check("покрытие считает активные", db.category_coverage() == (6, 5), str(db.category_coverage()))
+    written = query("select category from products where product_code = %s", (codes[5],))
+    check("ножницы ушли в инструменты", written[0][0] == "инструменты", str(written[0][0]))
+    check("категории известны", set(db.known_categories()) >= {"инструменты", "бакалея", "молочное"},
+          str(db.known_categories()))
+
+    overview = db.get_category_overview()
+    named = {row[0]: row for row in overview}
+    # Топор и ножницы — одна категория, авоська осталась нераспознанной
+    check("индекс считает товары", named["инструменты"][1] == 2, str(named.get("инструменты")))
+    check("нераспознанное идёт отдельной строкой", named[fm.catalog.UNSET_CATEGORY][1] == 1,
+          str(named.get(fm.catalog.UNSET_CATEGORY)))
+    check("минимумка видна в индексе", named["бакалея"][3] >= 1, str(named.get("бакалея")))
+    check("индекс сортируется минимумками", overview[0][3] >= overview[-1][3],
+          str([(r[0], r[3]) for r in overview]))
+
+    items = db.get_category_items("инструменты")
+    check("товары категории отдаются", [r[0] for r in items] == [codes[5], codes[7]],
+          str([r[0] for r in items]))
+    check("в карточке есть цена и планка", items and float(items[0][3]) == 1172.0
+          and float(items[0][4]) == 820.0, str(items[0][3:6] if items else None))
+    check("чужой категории нет", db.get_category_items("верблюды") == [])
+
+    # Деактивированный товар витрине не показываем, даже если категория у него есть
+    execute("update products set is_active = false where product_code = %s", (codes[7],))
+    check("снятый из обхода вне витрины",
+          [r[0] for r in db.get_category_items("инструменты")] == [codes[5]]
+          and all(codes[7] != r[0] for r in db.get_selection("drop", limit=20)))
+    execute("update products set is_active = true where product_code = %s", (codes[7],))
+
+    low = db.get_selection("low", limit=20)
+    drop = db.get_selection("drop", limit=20)
+    check("подборка минимумка наполнена", codes[6] in [r[0] for r in low], str([r[0] for r in low]))
+    check("минимумка сортируется по скидке",
+          [float(r[7]) for r in low] == sorted((float(r[7]) for r in low), reverse=True),
+          str([(r[0], round(float(r[7]))) for r in low]))
+    check("подборка упало наполнена", codes[5] in [r[0] for r in drop] and codes[10] in [r[0] for r in drop],
+          str([r[0] for r in drop]))
+    check("метрика падения в процентах",
+          0 < float(drop[0][7]) <= 100, f"metric={drop[0][7] if drop else None}")
+    check("неизвестная подборка пуста", db.get_selection("туфта") == [])
+    check("счётчик подборок совпадает с выборкой", db.count_selection("drop") == len(drop))
+
+    db.register_demand("топор", codes[7])
+    db.register_demand("топор", codes[7])
+    db.register_demand("ножницы", codes[5])
+    demand = db.get_selection("demand", limit=20)
+    check("подборка популярного по спросу", [r[0] for r in demand] == [codes[7], codes[5]],
+          str([r[0] for r in demand]))
+    check("метрика спроса — число выборов", float(demand[0][7]) == 2, str(demand[0][7]))
+
+    # Команды приложения: кнопка VK присылает тот же текст, что человек набирает руками
+    answer = fm.analyze_message("Каталог", user_a)
+    check("каталог открывается индексом", answer.startswith("Каталог: 3 категории") and "инструменты" in answer,
+          answer.splitlines()[0])
+    answer = fm.analyze_message("каталог инструменты", user_a)
+    check("категория по своему слову", "инструменты: 2 шт." in answer and "Ножницы" in answer
+          and "Топор" in answer, answer.splitlines()[0])
+    answer = fm.analyze_message("каталог молочка", user_a)
+    check("категория узнаётся по разговорному слову", "молочное: 1 шт." in answer and "Йогурт" in answer,
+          answer.splitlines()[0])
+    answer = fm.analyze_message("каталог ножей", user_a)
+    check("нераспознанное слово уходит в поиск", "по запросу «ножей»" in answer or "Нашёл" in answer,
+          answer.splitlines()[0])
+    check("служебное слово не мешает поиску", "каталог ножей" not in answer, answer.splitlines()[0])
+    # Та же судьба у неизвестного рецепта подборки: ищем по остатку фразы
+    check("неизвестная подборка ищется по своему слову",
+          "«туфта»" in fm.analyze_message("подборка туфта", user_a))
+    answer = fm.analyze_message("Подборки", user_a)
+    check("список подборок показан", "минимумка" in answer and "упало" in answer and "популярное" in answer,
+          answer.splitlines()[0])
+    answer = fm.analyze_message("подборка упало", user_a)
+    check("подборка по имени отдаёт карточки", "Подборка «упало»" in answer and "https://" in answer,
+          answer.splitlines()[0])
+    check("в подборке есть метрика падения", "за период ниже на" in answer,
+          [l for l in answer.splitlines() if "ниже на" in l][:1])
+    answer = fm.analyze_message("подборка минимумка", user_a)
+    check("минимумка помечена в карточке", "сейчас на своей минимумке" in answer,
+          [l for l in answer.splitlines() if "минимумке" in l][:1])
+    check("число после команды — лимит, а не категория",
+          fm.analyze_message("каталог 2", user_a).startswith("Каталог:"))
+    answer = fm.analyze_message("Мои подписки", user_a)
+    check("свой список сгруппирован по категориям", "инструменты (1)" in answer, answer.splitlines()[0])
+    check("подписка другого пользователя не видна",
+          "Топор" not in fm.analyze_message("Мои подписки", user_a)
+          and "Топор" in fm.analyze_message("Мои подписки", user_b))
+    answer = fm.analyze_message("Помощь", user_a)
+    check("помощь описывает приложение", "Каталог" in answer and "Подборки" in answer)
+    check("обычный запрос не перехватывается витриной",
+          "ничего не найдено" in fm.analyze_message("шерстеед", user_a).lower())
+
+    db.heartbeat("cron", "проверено 6, категорий 5")
+    report = fm.filter_command("###", 777)
+    check("в отчёте владельца есть строка каталога",
+          "Каталог: категорий" in report, [l for l in report.splitlines() if "Каталог" in l])
+
+
 if __name__ == "__main__":
     try:
         with psycopg.connect(migrate.conninfo(), connect_timeout=5) as probe:
@@ -336,6 +469,8 @@ if __name__ == "__main__":
     phase_cron()
     reset_tables()
     phase_user()
+    reset_tables()
+    phase_catalog()
 
     print(f"\nИТОГО: OK={ok} ПРОВАЛОВ={fail}")
     raise SystemExit(1 if fail else 0)

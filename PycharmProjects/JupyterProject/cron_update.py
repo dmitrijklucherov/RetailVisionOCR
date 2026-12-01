@@ -12,6 +12,7 @@ from vk_api import vk_api
 from vk_api.exceptions import ApiError, VkApiError
 
 from paths import ENV_FILE, LOG_DIR
+import catalog
 from data_base import Database
 from alert_rules import decide, build_message, REASON_TARGET
 from test_connection import run_parser, reset_browser
@@ -34,6 +35,8 @@ DEGRADED_STREAK = int(os.getenv("CRON_DEGRADED_STREAK", "4"))
 DEGRADED_HOLD_MIN = 120
 # Доля неудач за прогон, после которой владельцу уходит тревога
 FAILURE_ALERT_SHARE = 0.5
+# За один прогон разбираем не больше стольких названий: крон и так ходит часто
+CATEGORY_BATCH = 100
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").replace(",", " ").split() if x.strip().isdigit()]
 
 # Один прогон = одно состояние, чтобы не читать пул из нескольких мест
@@ -144,7 +147,31 @@ def deliver_alerts(vk) -> dict:
     return stats
 
 
-# 5. Основной цикл: посмотреть очередные товары, записать, поставить уведомления, разослать
+# 5. Категории витрины берутся из названия товара, поэтому проставляются без сети.
+#    Раньше они не считались вовсе: товар без категории просто висел в «без категории»
+def backfill_categories() -> int:
+    try:
+        rows = db.get_uncategorized(CATEGORY_BATCH)
+    except (PoolTimeout, OperationalError) as db_error:
+        logging.error(f"[Каталог] Список без категории не получен: {db_error}")
+        return 0
+    pairs = []
+    for product_code, title in rows:
+        category = catalog.classify_title(title or "")
+        if category:
+            pairs.append((product_code, category))
+    if not pairs:
+        return 0
+    try:
+        written = db.set_categories(pairs)
+        if written:
+            logging.info(f"[Каталог] Категории проставлены: {written} из {len(pairs)}")
+        return written
+    except (PoolTimeout, OperationalError) as db_error:
+        logging.error(f"[Каталог] Категории не записаны: {db_error}")
+        return 0
+
+# 6. Основной цикл: посмотреть очередные товары, записать, поставить уведомления, разослать
 def run_cycle() -> dict:
     logging.info("--- Автономный цикл начат ---")
     started = time.time()
@@ -206,10 +233,12 @@ def run_cycle() -> dict:
         stats["alerts_retry"] += 1
 
     stats["runtime"] = round(time.time() - started, 1)
+    # Каталог достраиваем после обхода: за прогон могли добавиться новые названия
+    stats["categorized"] = backfill_categories()
     summary = (f"Проверено {stats['total']}, читается {stats.get('ok', 0)}, сбой {stats.get('failed', 0)}, "
                f"писем поставлено {stats.get('queued', 0)}, отправлено {stats.get('alerts_sent', 0)}, "
                f"заблокировано {stats.get('alerts_blocked', 0)}, на повторе {stats.get('alerts_retry', 0)}, "
-               f"время {stats['runtime']}с")
+               f"категорий {stats.get('categorized', 0)}, время {stats['runtime']}с")
     try:
         db.heartbeat("cron", summary)
     except (PoolTimeout, OperationalError) as db_error:
@@ -229,7 +258,7 @@ def run_cycle() -> dict:
     return stats
 
 
-# 6. Утренняя сводка: что изменилось, даже если писем не было
+# 7. Утренняя сводка: что изменилось, даже если писем не было
 def daily_digest() -> None:
     try:
         snap = db.get_health_snapshot()
@@ -241,6 +270,8 @@ def daily_digest() -> None:
                 f"Подписчиков: {snap['subscribers']}, наблюдений цены: {snap['prices']}\n"
                 f"Писем отправлено: {snap['alerts_sent']}, в ожидании: {snap['alerts_pending']}, "
                 f"не дошло: {snap['alerts_failed']}\n"
+                f"Каталог: категорий {snap['catalog_categories']}, без категории {snap['catalog_uncategorized']}\n"
+                f"У своей минимумки: {db.count_selection('low')} шт.\n"
                 f"Последний прогон: {last}")
         notify_owner(text)
         logging.info("[Сводка] Уходящая владельцу собрана")

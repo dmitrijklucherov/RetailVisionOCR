@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS products (
     next_check_at   TIMESTAMP,
     volatility      NUMERIC NOT NULL DEFAULT 0,
     fail_count      INTEGER NOT NULL DEFAULT 0,
-    is_active       BOOLEAN NOT NULL DEFAULT TRUE
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    category        VARCHAR
 );
 
 CREATE TABLE IF NOT EXISTS user_subscriptions (
@@ -86,6 +87,9 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAUL
 ALTER TABLE products ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE user_subscriptions ADD COLUMN IF NOT EXISTS target_price NUMERIC;
 ALTER TABLE user_subscriptions ADD COLUMN IF NOT EXISTS last_alert_at TIMESTAMP;
+-- Категория витрины: проставляется ботом по названию (catalog.py), пустая — значит
+-- классификатор ещё не распознал товар, и он показывается в «без категории»
+ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR;
 
 -- Выборка последней цены и аналитики за период идёт по этому индексу
 CREATE INDEX IF NOT EXISTS idx_price_history_product_date
@@ -100,3 +104,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_alert_queue_open
 -- Крон обходит товары по давности проверки, а не в случайном порядке
 CREATE INDEX IF NOT EXISTS idx_products_due
     ON products (is_active, last_checked_at NULLS FIRST);
+
+-- Витрина отдаёт товары категории одним срезом
+CREATE INDEX IF NOT EXISTS idx_products_category
+    ON products (category, is_active);

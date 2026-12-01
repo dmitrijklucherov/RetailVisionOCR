@@ -52,7 +52,7 @@ def verify_schema() -> list:
     missing = []
     checks = {
         "products": ["product_code", "url", "last_checked_at", "next_check_at", "volatility",
-                     "fail_count", "is_active"],
+                     "fail_count", "is_active", "category"],
         "user_subscriptions": ["vk_id", "product_code", "target_price", "last_alert_at"],
         "price_history": ["product_code", "price", "check_date"],
         "alert_queue": ["vk_id", "product_code", "reason", "status", "attempts"],

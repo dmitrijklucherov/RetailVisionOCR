@@ -17,6 +17,9 @@ from learning import (adaptive_timeout, alias_confidence, is_low_price, is_parse
                       normalize_query, update_volatility)
 from vision_core import extract_title, normalize_text
 from ai_search import AISearch
+from catalog import (CATEGORY_NAMES, UNSET_CATEGORY, classify_title, help_text, match_category,
+                     match_selection, plural, render_card, render_catalog_index,
+                     render_catalog_items, render_selection, render_selection_index)
 
 
 def test_product_code_prefixes():
@@ -245,6 +248,86 @@ def test_demand_reorders_without_breaking_threshold():
     assert learned_codes.index(last) <= base_codes.index(last)
     # Порог сходства спрос не перебивает: товар не о запросе в выдачу не попадёт
     assert search.find_best_matches("qqxxzz чужое", products, demand={"M_1": 1.0}) == []
+
+
+def test_catalog_classifies_titles_from_the_real_database():
+    # Названия взяты из рабочей базы: именно по ним и писались правила
+    cases = {
+        "Манка Шебекинская из твердой пшеницы 500г": "бакалея",
+        "Шампунь для волос Pantene Pro-V Aqua Light 400мл": "уход и косметика",
+        "Туалетная бумага белая Deluxe Zemma 8 рулонов 3 слоя": "товары для дома",
+        "Аккумуляторные батарейки ААА КОСМОС 1100 mAh, мизинчиковые 12 шт.":
+            "элементы питания и электрика",
+        "Жидкий акрил для ванны Finnacryl 1,2-1,9 м. 4 кг": "ремонт и отделка",
+        "Топор кованый Тундра, фиберглассовое 3К топорище 70 см, 1400 г": "инструменты",
+        "Ножницы по металлу": "инструменты",
+        "Душ походный аккумуляторный портативный, туристический душ": "туризм и отдых",
+        "Набор кухонных ножей": "посуда и кухня",
+    }
+    for title, expected in cases.items():
+        assert classify_title(title) == expected, f"{title} -> {classify_title(title)}"
+    assert classify_title("Авоська на колёсах, 40 л") is None
+    assert classify_title("") is None and classify_title(None) is None
+
+
+def test_catalog_rule_order_resolves_word_conflicts():
+    # Порядок правил решает спор слов: без него одна основа уводит товар не туда
+    assert classify_title("Печень трески, 180 г") == "мясо и рыба"
+    assert classify_title("Печенье овсяное, 250 г") == "сладости и снеки"
+    assert classify_title("Электрочайник Redmond 1.8 л") == "техника"
+    assert classify_title("Шампунь для животных") == "животные"
+    assert classify_title("Шампунь для волос") == "уход и косметика"
+    assert classify_title("Набор для рисования 36 цветов") == "детское"
+    assert classify_title("Горшочек для цветов керамика") == "сад и огород"
+    assert classify_title("Раскраска машинки") == "детское"
+    assert classify_title("Кроссовки детские") == "одежда и обувь"
+    assert classify_title("Соль морская пищевая 1кг") == "бакалея"
+
+
+def test_catalog_matches_users_own_words():
+    assert match_category("молочка", CATEGORY_NAMES) == "молочное"
+    assert match_category("инструмент", CATEGORY_NAMES) == "инструменты"
+    assert match_category("элементы питания и электрика", CATEGORY_NAMES) == "элементы питания и электрика"
+    assert match_category("совершенно несусветное", CATEGORY_NAMES) is None
+    assert match_category("", CATEGORY_NAMES) is None
+    assert match_selection("минимумку") == ("минимумка", "low")
+    assert match_selection("упало") == ("упало", "drop")
+    assert match_selection("популярное") == ("популярное", "demand")
+    assert match_selection("абракадабра") is None
+
+
+def test_russian_plural_forms_in_catalog():
+    forms = ("категория", "категории", "категорий")
+    assert [plural(n, forms) for n in (1, 2, 5, 11, 14, 21, 24, 111)] == [
+        "категория", "категории", "категорий", "категорий", "категорий",
+        "категория", "категории", "категорий",
+    ]
+
+
+def test_catalog_rendering_shows_price_and_own_low():
+    index = render_catalog_index([("молочное", 3, 2, 1), (UNSET_CATEGORY, 1, 1, 0)])
+    assert index.startswith("Каталог: 1 категория, 4 товара")
+    assert "у минимумки 1" in index and "цену знаю для 2" in index
+    assert "пока без категории" in index
+    assert "Каталог пуст" in render_catalog_index([])
+
+    card = render_card(1, ("O_1", "Ножницы", "https://ozon.ru/product/1/", 1172, 820, 1200, 4))
+    assert "минимум за 30 дн. 820" in card and card.endswith("https://ozon.ru/product/1/")
+    assert "цену ещё не видел" in render_card(1, ("O_1", "Нет цены", "", None, None, None, 0))
+    assert "В категории «TOOLS» пока пусто" in render_catalog_items([], "TOOLS")
+
+    low = render_selection("минимумка", "low", [("M_2", "Манка", "https://m/2", 90, 90, 90, 2, 0)])
+    assert "сейчас на своей минимумке" in low and "за период ниже" not in low
+    drop = render_selection("упало", "drop", [("O_1", "Топор", "https://o/1", 1900, 1793, 2290, 4, 25)])
+    assert "за период ниже на 25%" in drop and "недавнего максимума" not in drop
+    demand = render_selection("популярное", "demand", [("O_1", "Топор", "https://o/1", 1900, 1793, 2290, 4, 2)])
+    assert "выбирали 2 раза" in demand and "недавнего максимума" in demand
+    assert "пока пуста" in render_selection("упало", "drop", [])
+
+    menu = render_selection_index([("минимумка", 0), ("упало", 2)])
+    assert "упало — сильнее всего снизилось за период (2 шт.)" in menu
+    assert "минимумка — цена встала на свою историческую минимумку (пока пусто)" in menu
+    assert "Каталог" in help_text() and "Подборки" in help_text()
 
 
 if __name__ == "__main__":

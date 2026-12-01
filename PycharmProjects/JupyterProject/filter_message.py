@@ -12,7 +12,8 @@ from paths import ENV_FILE
 from psycopg import OperationalError, IntegrityError, DataError
 from psycopg_pool import PoolTimeout
 from test_connection import run_parser
-from data_base import Database, build_product_code
+import catalog
+from data_base import Database, build_product_code, CATALOG_LIMIT
 from ai_search import AISearch
 from alert_rules import format_value
 from learning import normalize_query
@@ -64,6 +65,16 @@ TARGET_PATTERN = re.compile(
     re.IGNORECASE
 )
 TARGET_CLEAR = re.compile(r'(?:без цели|снять цель|убрать цель|любую цену)', re.IGNORECASE)
+
+# Витрина вызывается словами: кнопка VK просто присылает тот же текст.
+# Хвост после слова — аргумент («каталог молочка»), его забирает группа 1
+CATALOG_TRIGGER = re.compile(r'^(?:каталог|витрина)\b[:\s,.-]*(.*)$', re.IGNORECASE | re.DOTALL)
+SELECTION_TRIGGER = re.compile(r'^(?:подборк\w*|выборк\w*)\b[:\s,.-]*(.*)$', re.IGNORECASE | re.DOTALL)
+MY_SUBS_TRIGGER = re.compile(r'^(?:мои подписки|мой список|подписки|список)\b[:\s,.-]*(.*)$',
+                             re.IGNORECASE | re.DOTALL)
+HELP_TRIGGER = re.compile(r'^(?:помощь|помощи|help|start|меню|команды|что умеешь)\b', re.IGNORECASE)
+# «каталог 3» означает лимит, а не категорию из трёх букв
+SIZE_ONLY = re.compile(r'^\d+\s*$')
 
 # Память последних выдач поиска по пользователю: (нормазапрос, [коды], время)
 _offers: dict = {}
@@ -159,6 +170,7 @@ def status_report(scope: str = "") -> str:
         f"Подписок: {snap['subscribers']}, наблюдений цены: {snap['prices']}",
         f"Писем: отправлено {snap['alerts_sent']}, в очереди {snap['alerts_pending']}, "
         f"не дошло {snap['alerts_failed']}",
+        f"Каталог: категорий {snap['catalog_categories']}, без категории {snap['catalog_uncategorized']}",
     ]
     for runner, ran_at, note in db.get_heartbeats():
         age_hours = (time.time() - ran_at.timestamp()) / 3600 if ran_at else None
@@ -186,14 +198,23 @@ def my_list_report(peer_id: int) -> str:
     rows = db.get_user_products(peer_id)
     if not rows:
         return "Пока за товарами не следишь. Пришли ссылку — начну."
+    # Группируем по категории: список из двадцати товаров безразмерной простынёй не читается
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row[8] or catalog.UNSET_CATEGORY, []).append(row)
     lines = [f"Следишь за {len(rows)} шт.:"]
-    for index, row in enumerate(rows, start=1):
-        product_code, title, url, target, last_price, checked_at, fails, active = row
-        mark = "·" if active else "⏸"
-        current = f"{format_value(last_price)} руб" if last_price else "цена не известна"
-        goal = f", цель {format_value(target)} руб" if target else ""
-        when = f"смотрел {checked_at:%d.%m %H:%M}" if checked_at else "ещё не смотрел"
-        lines.append(f"{index}) {mark} {title} — {current}{goal}, {when}\n    {url}")
+    index = 0
+    for category, items in grouped.items():
+        lines.append(f"\n{category} ({len(items)})")
+        for row in items:
+            _, title, url, target, last_price, checked_at, _, active = row[:8]
+            index += 1
+            mark = "·" if active else "⏸"
+            current = f"{format_value(last_price)} руб" if last_price else "цену ещё не видел"
+            goal = f", цель {format_value(target)} руб" if target else ""
+            when = f"смотрел {checked_at:%d.%m %H:%M}" if checked_at else "ещё не смотрел"
+            lines.append(f"{index}) {mark} {title} — {current}{goal}, {when}\n    {url}")
+    lines.append("")
     lines.append("Скажи «до N руб» вместе со ссылкой — напишу именно при этой цене.")
     return "\n".join(lines)
 
@@ -354,7 +375,8 @@ def search_products(query: str, top_limit: int, days_depth: int, peer_id: Option
     matches = ai.find_best_matches(query, all_products, limit=top_limit, demand=demand)
     if not matches:
         return (f"По запросу «{query}» ничего не найдено в твоей базе.\n"
-                f"Пришли ссылку на товар, и я начну следить за его ценой.")
+                f"Пришли ссылку на товар, и я начну следить за его ценой.\n"
+                f"Скажи «каталог» — покажу, что уже накоплено по категориям.")
     if peer_id is not None:
         _remember_offers(peer_id, query_norm, [str(m[0]) for m in matches])
     blocks = []
@@ -367,7 +389,64 @@ def search_products(query: str, top_limit: int, days_depth: int, peer_id: Option
     header = f"Нашёл {len(matches)} шт. по запросу «{query}» (период {days_depth} дн.):"
     return header + "\n\n" + "\n\n".join(blocks)
 
-# 14. Функция распределения принимаемых данных
+# 14. Каталог: индекс категорий или товары одной категории. None означает, что слово
+#     категорией не оказалось, и запрос честнее отправить в обычный поиск
+def catalog_report(argument: str, limit: int = CATALOG_LIMIT,
+                   days_depth: int = DEFAULT_DAYS) -> Optional[str]:
+    argument = "" if SIZE_ONLY.match(argument) else argument.strip()
+    try:
+        if argument:
+            category = catalog.match_category(argument, db.known_categories())
+            if not category:
+                return None
+            rows = db.get_category_items(category, days=days_depth, limit=limit)
+            return catalog.render_catalog_items(rows, category, days_depth)
+        return catalog.render_catalog_index(db.get_category_overview(days=days_depth))
+    except (PoolTimeout, OperationalError) as db_error:
+        logging.error(f"[Каталог] База недоступна: {db_error}")
+        return "База данных сейчас недоступна"
+
+# 15. Подборки: список рецептов без аргумента, готовая выборка с ним
+def selection_report(argument: str, limit: int = CATALOG_LIMIT,
+                     days_depth: int = DEFAULT_DAYS) -> Optional[str]:
+    argument = "" if SIZE_ONLY.match(argument) else argument.strip()
+    try:
+        if not argument:
+            counts = [(name, db.count_selection(kind, days_depth)) for name, kind, _ in catalog.SELECTIONS]
+            return catalog.render_selection_index(counts, days_depth)
+        matched = catalog.match_selection(argument)
+        if not matched:
+            return None
+        name, kind = matched
+        rows = db.get_selection(kind, days=days_depth, limit=limit)
+        return catalog.render_selection(name, kind, rows, days_depth)
+    except (PoolTimeout, OperationalError) as db_error:
+        logging.error(f"[Подборка] База недоступна: {db_error}")
+        return "База данных сейчас недоступна"
+
+# 16. Диспетчер словесных команд: кнопка в VK и набранное руками слово идут одной дорогой.
+#     Если слово команды узнали, а категорию или подборку — нет, служебное слово убираем
+#     из запроса: искать надо «ножей», а не «каталог ножей»
+def app_command(model: FilterMessage, peer_id: int, limit: int, days_depth: int) -> Optional[str]:
+    body = (model.clean_text or "").strip()
+    if not body:
+        return None
+    if HELP_TRIGGER.match(body):
+        return catalog.help_text()
+    if MY_SUBS_TRIGGER.match(body):
+        return my_list_report(peer_id)
+    for pattern, report in ((CATALOG_TRIGGER, catalog_report), (SELECTION_TRIGGER, selection_report)):
+        found = pattern.match(body)
+        if not found:
+            continue
+        argument = found.group(1).strip()
+        reply = report(argument, limit, days_depth)
+        if reply is None and argument:
+            model.clean_text = argument
+        return reply
+    return None
+
+# 17. Функция распределения принимаемых данных
 def analyze_message(raw_text: str, peer_id: int) -> str:
     # 1. Проверка на спецкоманды (выполняется сразу, без модели)
     command_reply = filter_command(raw_text, peer_id)
@@ -410,9 +489,16 @@ def analyze_message(raw_text: str, peer_id: int) -> str:
                 f"{', цена: ' + format_price(price) + ' руб.' if price is not None else ', но цена не найдена'}.\n"
                 f"Артикул определить не удалось, поэтому подписка не оформлена.")
 
-    # 3. Проверка на текстовый запрос (если ссылки в сообщении не было)
+    # 3. Команды приложения: витрина, подборки, свой список, помощь.
+    #    Числа уже разобраны моделью, поэтому «каталог 3» даёт три карточки
+    app_reply = app_command(model_data, peer_id,
+                            model_data.top_limit or CATALOG_LIMIT, days_depth)
+    if app_reply:
+        return app_reply
+
+    # 4. Проверка на текстовый запрос (если ссылки в сообщении не было)
     if not model_data.clean_text:
         return "Запрос пуст. Пожалуйста, напишите название товара."
 
-    # 4. Нечеткий поиск по названиям товаров из базы
+    # 5. Нечеткий поиск по названиям товаров из базы
     return search_products(model_data.clean_text, top_limit, days_depth, peer_id)

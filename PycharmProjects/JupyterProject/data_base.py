@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from psycopg_pool import ConnectionPool
 
 from paths import ENV_FILE
+from catalog import MIN_SAMPLES_FOR_CARD, UNSET_CATEGORY
 from learning import next_check_delay_minutes, update_volatility
 
 # Явный путь к файлу: поиск от текущей директории ломается при запуске из cron
@@ -28,6 +29,32 @@ ALERT_BATCH = 60
 ALERT_TTL_DAYS = 7
 # Сколько последних цен участвует в расчёте волатильности и порога низкой цены
 HISTORY_WINDOW = 40
+# Окно витрины: старше него цену уже нельзя называть «своей текущей планкой»
+CATALOG_WINDOW_DAYS = 30
+# Карточек в выдаче витрины: сообщение длиннее этого в переписке режут
+CATALOG_LIMIT = 8
+
+# Общий срез истории для всех запросов витрины: последняя цена и агрегат по окну.
+# Держится одной строкой, чтобы «цена сейчас» везде считалась одинаково
+PRICE_CTES = """
+with last_price as (
+    select distinct on (product_code) product_code, price
+    from price_history
+    order by product_code, check_date desc
+),
+window_stats as (
+    select product_code,
+           min(price) as min_price,
+           max(price) as max_price,
+           (array_agg(price order by check_date asc))[1] as first_price,
+           count(*) as samples
+    from price_history
+    where check_date >= now() - make_interval(days => %s)
+    group by product_code
+)
+"""
+# Пустая строка в категории для базы то же самое, что «без категории» для пользователя
+CATEGORY_EXPR = f"coalesce(nullif(btrim(p.category), ''), %s)"
 
 # Префикс маркетплейса в составном идентификаторе товара
 def build_product_code(url: str, sku_id: int) -> str:
@@ -441,7 +468,7 @@ class Database:
             select p.product_code, p.title, p.url, s.target_price,
                    (select price from price_history h where h.product_code = p.product_code
                     order by h.check_date desc limit 1) as last_price,
-                   p.last_checked_at, p.fail_count, p.is_active
+                   p.last_checked_at, p.fail_count, p.is_active, p.category
             from user_subscriptions s
             join products p on p.product_code = s.product_code
             where s.vk_id = %s
@@ -561,6 +588,9 @@ class Database:
             "alerts_failed": "select count(*) from alert_queue where status in ('failed', 'blocked');",
             "last_drop": "select product_code, new_price, created_at from alert_queue "
                          "where status = 'sent' order by sent_at desc limit 1;",
+            "catalog_categories": "select count(distinct nullif(btrim(category), '')) from products "
+                                  "where is_active;",
+            "catalog_uncategorized": "select count(*) from products where nullif(btrim(category), '') is null;",
         }
         snapshot: Dict[str, Any] = {}
         with self._conn() as conn:
@@ -571,3 +601,170 @@ class Database:
                     snapshot[key] = row[0] if row and len(row) == 1 else row
             conn.commit()
         return snapshot
+
+    # ---------------------------------------------------------------------
+    # 20. Витрина. Категории и подборки читаются из того, что бот уже накопил,
+    #     поэтому наполняются сами по мере обхода товаров
+    def get_uncategorized(self, limit: int = 200) -> List[Tuple[str, str]]:
+        query = """
+            select product_code, title
+            from products
+            where nullif(btrim(category), '') is null
+            order by product_code
+            limit %s;
+        """
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query, (int(limit),))
+                return cursor.fetchall()
+
+    # 21. Проставка категорий пачкой в одной транзакции. Уже категоризованный товар
+    #     не перезаписывается: решение, принятое однажды, не должно меняться на каждый чих
+    def set_categories(self, pairs) -> int:
+        written = 0
+        if not pairs:
+            return written
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                for product_code, category in pairs:
+                    if not product_code or not category:
+                        continue
+                    cursor.execute(
+                        "update products set category = %s where product_code = %s "
+                        "and nullif(btrim(category), '') is null;",
+                        (category[:60], product_code)
+                    )
+                    written += cursor.rowcount
+                conn.commit()
+        return written
+
+    # 22. Покрытие каталога: (всего активных, с категорией)
+    def category_coverage(self) -> Tuple[int, int]:
+        query = """
+            select count(*), count(nullif(btrim(category), ''))
+            from products
+            where is_active;
+        """
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query)
+                row = cursor.fetchone()
+                return (int(row[0]), int(row[1])) if row else (0, 0)
+
+    def known_categories(self) -> List[str]:
+        query = """
+            select distinct btrim(category)
+            from products
+            where nullif(btrim(category), '') is not null
+            order by 1;
+        """
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query)
+                return [str(row[0]) for row in cursor.fetchall()]
+
+    # 23. Индекс категорий: сколько товаров и сколько из них встали на свою минимумку
+    def get_category_overview(self, days: int = CATALOG_WINDOW_DAYS) -> List[Tuple[Any, ...]]:
+        query = PRICE_CTES + f"""
+            select {CATEGORY_EXPR} as category,
+                   count(*) as items,
+                   count(l.price) as priced,
+                   count(*) filter (where l.price is not null and w.min_price is not null
+                                          and l.price <= w.min_price) as at_min
+            from products p
+            left join last_price l on l.product_code = p.product_code
+            left join window_stats w on w.product_code = p.product_code
+            where p.is_active
+            group by 1
+            order by at_min desc, items desc, category asc;
+        """
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query, (int(days), UNSET_CATEGORY))
+                return [
+                    (str(r[0]), int(r[1]), int(r[2]), int(r[3]))
+                    for r in cursor.fetchall()
+                ]
+
+    # 24. Товары категории: сначала те, что у своей минимумки, затем по цене
+    def get_category_items(self, category: str, days: int = CATALOG_WINDOW_DAYS,
+                           limit: int = CATALOG_LIMIT) -> List[Tuple[Any, ...]]:
+        if category == UNSET_CATEGORY:
+            predicate = "(p.category is null or btrim(p.category) = '')"
+            params: List[Any] = [int(days)]
+        else:
+            predicate = "btrim(p.category) = %s"
+            params = [int(days), category]
+        query = PRICE_CTES + f"""
+            select p.product_code, p.title, p.url, l.price, w.min_price, w.max_price, w.samples
+            from products p
+            left join last_price l on l.product_code = p.product_code
+            left join window_stats w on w.product_code = p.product_code
+            where p.is_active and {predicate}
+            order by (l.price is not null and w.min_price is not null
+                      and l.price <= w.min_price) desc nulls last,
+                     l.price asc nulls last,
+                     p.title asc
+            limit %s;
+        """
+        params.append(int(limit))
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query, params)
+                return cursor.fetchall()
+
+    # 25. Подборка по имени. Метрика в последней колонке: для low и drop это доля
+    #     снижения в процентах, для demand — число раз, когда товар выбирали
+    def get_selection(self, kind: str, days: int = CATALOG_WINDOW_DAYS,
+                      limit: int = CATALOG_LIMIT) -> List[Tuple[Any, ...]]:
+        body = {
+            "low": """
+                select p.product_code, p.title, p.url, l.price, w.min_price, w.max_price, w.samples,
+                       (w.max_price - l.price) / nullif(w.max_price, 0) * 100 as metric
+                from products p
+                join last_price l on l.product_code = p.product_code
+                join window_stats w on w.product_code = p.product_code
+                where p.is_active and w.samples >= %s and l.price <= w.min_price
+                order by metric desc nulls last, p.title asc
+                limit %s;
+            """,
+            "drop": """
+                select p.product_code, p.title, p.url, l.price, w.min_price, w.max_price, w.samples,
+                       (w.first_price - l.price) / nullif(w.first_price, 0) * 100 as metric
+                from products p
+                join last_price l on l.product_code = p.product_code
+                join window_stats w on w.product_code = p.product_code
+                where p.is_active and w.samples >= %s and w.first_price > l.price
+                order by metric desc nulls last, p.title asc
+                limit %s;
+            """,
+            "demand": """
+                select p.product_code, p.title, p.url, l.price, w.min_price, w.max_price, w.samples,
+                       sum(q.hits) as metric
+                from query_alias q
+                join products p on p.product_code = q.product_code
+                left join last_price l on l.product_code = p.product_code
+                left join window_stats w on w.product_code = p.product_code
+                where p.is_active and q.updated_at >= now() - make_interval(days => %s)
+                group by p.product_code, p.title, p.url, l.price, w.min_price, w.max_price, w.samples
+                order by metric desc nulls last, p.title asc
+                limit %s;
+            """,
+        }.get(kind)
+        if not body:
+            return []
+        # Спрос считают по свежим закреплениям: старое желание уже не актуально
+        params: List[Any] = [int(days), int(days) if kind == "demand" else MIN_SAMPLES_FOR_CARD, int(limit)]
+        with self._conn() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(PRICE_CTES + body, params)
+                return [
+                    (r[0], r[1], r[2], r[3], r[4], r[5], int(r[6] or 0),
+                     float(r[7]) if r[7] is not None else None)
+                    for r in cursor.fetchall()
+                ]
+
+    # 26. Сколько позиций попало бы в подборку: нужно для её списка, без самих карточек
+    def count_selection(self, kind: str, days: int = CATALOG_WINDOW_DAYS) -> int:
+        rows = self.get_selection(kind, days=days, limit=1000)
+        return len(rows)
