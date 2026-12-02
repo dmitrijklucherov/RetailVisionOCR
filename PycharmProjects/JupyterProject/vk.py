@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import time
+from logging.handlers import RotatingFileHandler
 
 import requests
 
@@ -187,12 +188,14 @@ def start_bot():
 if __name__ == "__main__":
     # Создаем папку для логов
     os.makedirs(LOG_DIR, exist_ok=True)
-    # Настройка логирования
+    # Настройка логирования: бесконечный лог на сервере кончается местом на диске,
+    # поэтому 5 МБ на файл и три архивных хвоста
     logging.basicConfig(
         level=logging.INFO, # Обычные рабочие события бота
-        filename=os.path.join(LOG_DIR, "VKbot.log"), # Файл, куда сохранять лог
-        filemode="a", # Дописывать новое, не стирая старое
-        encoding="utf-8", # Кириллица в логе читается без кракозябр
+        handlers=[RotatingFileHandler(
+            os.path.join(LOG_DIR, "VKbot.log"), # Файл, куда сохранять лог
+            maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8" # Кириллица в логе читается без кракозябр
+        )],
         format="%(asctime)s - [%(levelname)s] - %(message)s", # Формат даты и сообщения
         datefmt="%Y-%m-%d %H:%M:%S" # Формат времени
     )

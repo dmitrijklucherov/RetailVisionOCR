@@ -2,6 +2,7 @@ import logging
 import os
 import random
 import time
+from logging.handlers import RotatingFileHandler
 
 import requests
 
@@ -281,11 +282,13 @@ def daily_digest() -> None:
 
 if __name__ == "__main__":
     os.makedirs(LOG_DIR, exist_ok=True)
+    # Прогон выходит каждые ~20 минут: без ротации лог разрастается до сотен мегабайт
     logging.basicConfig(
         level=logging.INFO,
-        filename=os.path.join(LOG_DIR, "cron_update.log"),
-        filemode="a",
-        encoding="utf-8",
+        handlers=[RotatingFileHandler(
+            os.path.join(LOG_DIR, "cron_update.log"),
+            maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )],
         format="%(asctime)s - [%(levelname)s] - %(message)s",
     )
     mode = (os.getenv("CRON_MODE", "cycle") or "cycle").strip().lower()
